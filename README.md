@@ -19,6 +19,10 @@ UTF-8 in `statescript_annotations.json` beside the debugger. The overlay's **F2*
 key toggles a transparent background. Game input remains active while using the
 overlay.
 
+In the overlay, **Camera Capture > Show actor positions in the world** marks where the
+server places each actor in the first match. It finds the camera by itself; the
+two-pose capture is not needed. The server address and port come from the Debugger tab.
+
 If startup reports `Could not locate resources`, move the launcher and its
 configuration to another folder and retry. Update any relative paths in the INI
 if their locations changed.

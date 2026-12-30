@@ -6,6 +6,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <smmintrin.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -13,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <string>
@@ -66,6 +68,9 @@ bool CandidateFromBytes(std::uintptr_t block, const std::uint8_t *bytes, Candida
     return false;
   std::array<float, 48> values{};
   std::memcpy(values.data(), bytes, kBlockBytes);
+  // The first-person weapon has its own camera: same eye, narrower FOV, 0.01 near plane.
+  if(std::fabs(values[14]) < 0.05f)
+    return false;
   std::copy_n(values.begin(), 16, candidate.projection.begin());
   std::copy_n(values.begin() + 16, 16, candidate.view.begin());
   std::copy_n(values.begin() + 32, 16, candidate.world.begin());
@@ -104,7 +109,27 @@ bool IsReadable(const MEMORY_BASIC_INFORMATION &info)
           p == PAGE_EXECUTE_WRITECOPY);
 }
 
-std::vector<Candidate> ScanCandidates()
+// Write-combined (GPU-visible) memory is uncached; plain copies crawl at ~50 MB/s.
+// Streaming loads read it a cache line at a time. Returns false if the page went away.
+bool StreamCopy(std::uint8_t *to, std::uintptr_t from, std::size_t bytes)
+{
+  __try
+  {
+    _mm_mfence();
+    for(std::size_t i = 0; i + 16 <= bytes; i += 16)
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(to + i),
+                       _mm_stream_load_si128(reinterpret_cast<__m128i *>(from + i)));
+    return true;
+  }
+  __except(EXCEPTION_EXECUTE_HANDLER)
+  {
+    return false;
+  }
+}
+
+// The live camera is only in GPU-visible memory; copies elsewhere are leftovers.
+// gpuOnly skips those and makes the scan faster.
+std::vector<Candidate> ScanCandidates(bool gpuOnly = false)
 {
   std::vector<Candidate> found;
   SYSTEM_INFO si{};
@@ -121,7 +146,8 @@ std::vector<Candidate> ScanCandidates()
     const auto end = start + info.RegionSize;
     if(end <= address)
       break;
-    if(IsReadable(info) && info.RegionSize >= kProjectionBytes)
+    const bool gpu = (info.Protect & PAGE_WRITECOMBINE) != 0;
+    if(IsReadable(info) && (gpu || !gpuOnly) && info.RegionSize >= kProjectionBytes)
     {
       std::uintptr_t cursor = start;
       while(cursor < end && found.size() < kMaxCandidates)
@@ -129,8 +155,11 @@ std::vector<Candidate> ScanCandidates()
         const auto amount = static_cast<std::size_t>(
             std::min<std::uintptr_t>(kReadChunkBytes, end - cursor));
         SIZE_T bytesRead = 0;
-        ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void *>(cursor),
-                          buffer.data(), amount, &bytesRead);
+        if(gpu)
+          bytesRead = StreamCopy(buffer.data(), cursor, amount) ? amount : 0;
+        else
+          ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void *>(cursor),
+                            buffer.data(), amount, &bytesRead);
         if(bytesRead < kProjectionBytes)
         {
           cursor += 0x1000;
@@ -140,7 +169,14 @@ std::vector<Candidate> ScanCandidates()
         for(std::size_t offset = 0;
             offset + kBlockBytes <= available && found.size() < kMaxCandidates; offset += 4)
         {
-          if(!HasProjectionSignature(buffer.data() + offset))
+          // Cheap first test: the two fixed 1.0f fields rule out nearly every offset.
+          constexpr std::uint32_t kOne = 0x3F800000u;
+          std::uint32_t field = 0;
+          std::memcpy(&field, buffer.data() + offset + 12, sizeof(field));
+          if(field != kOne)
+            continue;
+          std::memcpy(&field, buffer.data() + offset + 44, sizeof(field));
+          if(field != kOne || !HasProjectionSignature(buffer.data() + offset))
             continue;
           Candidate c;
           if(CandidateFromBytes(cursor + offset, buffer.data() + offset, c))
@@ -148,7 +184,7 @@ std::vector<Candidate> ScanCandidates()
         }
         if(amount == 0 || cursor + amount >= end)
           break;
-        cursor += amount - std::min<std::size_t>(amount, kBlockBytes - 4);
+        cursor += amount - std::min<std::size_t>(amount, kBlockBytes); // stays 16-byte aligned
       }
     }
     address = end;
@@ -280,6 +316,85 @@ void StartScan(ScanPurpose purpose)
   g_Worker = std::thread(FinishScan, purpose);
 }
 } // namespace
+
+namespace
+{
+std::vector<Candidate> g_Scanned; // result of ScanInBackground(), picked up by Follow()
+
+bool NearAny(const Candidate &c, const std::vector<std::array<float, 3>> &points, float radius)
+{
+  return std::any_of(points.begin(), points.end(), [&](const auto &p) {
+    const float dx = c.world[12] - p[0], dy = c.world[13] - p[1], dz = c.world[14] - p[2];
+    return dx * dx + dy * dy + dz * dz <= radius * radius;
+  });
+}
+} // namespace
+
+void ScanInBackground()
+{
+  if(g_Scanning.exchange(true, std::memory_order_acq_rel))
+    return;
+  if(g_Worker.joinable())
+    g_Worker.join();
+  // Takes a few seconds, so keep it off the render thread.
+  g_Worker = std::thread([] {
+    auto found = ScanCandidates(true);
+    std::lock_guard<std::mutex> lock(g_Mutex);
+    g_Status = "Scan found " + std::to_string(found.size()) + " camera blocks";
+    g_Scanned = std::move(found);
+    g_Scanning.store(false, std::memory_order_release);
+  });
+}
+
+std::optional<Candidate> Follow(const std::vector<std::array<float, 3>> &points, float radius)
+{
+  // Render thread only: every known block with the content seen last frame.
+  static std::vector<Candidate> known;
+  static std::optional<Candidate> current;
+
+  // The player respawned or teleported: do not keep drawing with the old camera.
+  if(current && !NearAny(*current, points, radius))
+    current.reset();
+  {
+    std::lock_guard<std::mutex> lock(g_Mutex);
+    if(!g_Scanned.empty())
+    {
+      // A new scan replaces the old addresses. Start from the largest group near a
+      // player; the loop below corrects it as soon as the camera moves.
+      known = std::move(g_Scanned);
+      g_Scanned.clear();
+      std::vector<Candidate> close;
+      std::copy_if(known.begin(), known.end(), std::back_inserter(close),
+                   [&](const Candidate &c) { return NearAny(c, points, radius); });
+      Candidate selected;
+      if(!current && !SelectLargestGroup(close, selected).empty())
+        current = selected;
+    }
+  }
+  // Old copies stay in memory and can outnumber the live one while moving, so only
+  // blocks rewritten since the previous frame may replace the current camera.
+  std::vector<Candidate> changed;
+  for(Candidate &old : known)
+  {
+    std::array<std::uint8_t, kBlockBytes> bytes{};
+    SIZE_T read = 0;
+    Candidate now;
+    if(ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void *>(old.block), bytes.data(),
+                         bytes.size(), &read) == FALSE || read != bytes.size() ||
+       !CandidateFromBytes(old.block, bytes.data(), now))
+      continue;
+    if(now.view == old.view && now.world == old.world && now.projection == old.projection)
+      continue;
+    old = now;
+    if(NearAny(now, points, radius))
+      changed.push_back(now);
+  }
+  // Nothing changed means the camera stood still, so the last result is still right.
+  Candidate selected;
+  if(!SelectLargestGroup(changed, selected).empty())
+    current = selected;
+  return current;
+}
 
 void CaptureFirstPose() { StartScan(ScanPurpose::ReferencePose); }
 

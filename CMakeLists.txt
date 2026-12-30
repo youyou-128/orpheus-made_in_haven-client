@@ -92,7 +92,7 @@ add_library(debugger_viewer STATIC
 target_include_directories(debugger_viewer PRIVATE external/json external/zlib/include)
 target_link_libraries(debugger_viewer PUBLIC IMGUI_NODE_EDITOR launch_ini debugger_annotations PRIVATE ${zlib_lib})
 
-add_library(debugger_ui STATIC UI/ui.cpp UI/camera_capture.cpp)
+add_library(debugger_ui STATIC UI/ui.cpp UI/camera_capture.cpp UI/world_markers.cpp)
 target_link_libraries(debugger_ui PUBLIC debugger_viewer debugger_protocol)
 add_library(d3d11_imgui_hook SHARED UI/d3d11hooks.cpp UI/utils.cpp)
 target_link_libraries(d3d11_imgui_hook PRIVATE debugger_ui hooks)

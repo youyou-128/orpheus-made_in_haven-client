@@ -26,6 +26,7 @@
 #include <optional>
 #include "position_chart.hpp"
 #include "camera_capture.hpp"
+#include "world_markers.hpp"
 // =============================================================================
 // ImGui overlay window
 //
@@ -58,6 +59,7 @@ bool g_ObservationMode = false;
 std::unordered_map<std::uint64_t, position_chart::History> g_PositionHistory;
 std::string g_PositionHistoryMatch;
 std::uint32_t g_LastPositionTick = 0;
+bool g_WorldMarkers = false;
 bool g_XyzChartOpen = false;
 std::uint64_t g_XyzChartEntity = 0;
 position_chart::Chart g_XyzChart;
@@ -457,6 +459,11 @@ void DrawCameraCapture()
   static camera_capture::Candidate lastCamera{};
   static bool hasLastCamera = false;
 
+  ImGui::Checkbox("Show actor positions in the world", &g_WorldMarkers);
+  ImGui::SameLine();
+  ImGui::TextDisabled("%s", world_markers::Status());
+  ImGui::Separator();
+
   ImGui::TextWrapped("Keep position still. Capture once looking down, then look up and capture again.");
   if (ImGui::Button("1. Capture looking down"))
     camera_capture::CaptureFirstPose();
@@ -700,6 +707,7 @@ void Shutdown() {
 }
 
 void Draw(const FrameInfo &info, const std::vector<LogEntry> &log) {
+  world_markers::Draw(g_WorldMarkers, g_DebugHost, static_cast<std::uint16_t>(g_DebugPort));
   DrawRemoteDebugger(info, log);
 }
 
